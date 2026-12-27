@@ -298,6 +298,7 @@ def grab_region(sct, region):
 
 
 class OcrWorker(QThread):
+    CONFIRM_S = 0.1  # 줄 수가 바뀐 것 같을 때 다시 읽어 확인하기까지의 시간
     state = Signal(object)
     error = Signal(str)
 
@@ -317,27 +318,37 @@ class OcrWorker(QThread):
         m = sct.monitors[1]
         return m["width"], m["height"]
 
-    def _grab(self, sct, key):
-        """해상도에 맞게 환산한 영역을 캡처한 뒤, 기준 해상도 크기로 되돌려서 반환.
-        (OCR 전처리/관문 체크 판정 기준을 해상도와 무관하게 유지)"""
-        x, y, w, h = self._regions[key]
+    def _capture(self, sct, regions):
+        """regions를 모두 포함하는 사각형을 한 번에 캡처. (이미지, 왼쪽 x, 위쪽 y)
+        캡처는 크기와 거의 무관하게 한 번에 몇 ms씩 걸리므로 따로 찍지 않고 합친다."""
         if self.test_image is not None:
-            img = self.test_image.crop((x, y, x + w, y + h))
-        else:
-            img = grab_region(sct, (x, y, w, h))
+            return self.test_image, 0, 0
+        left, top = min(r[0] for r in regions), min(r[1] for r in regions)
+        right = max(r[0] + r[2] for r in regions)
+        bottom = max(r[1] + r[3] for r in regions)
+        return grab_region(sct, (left, top, right - left, bottom - top)), left, top
+
+    @staticmethod
+    def _crop(frame, region):
+        img, left, top = frame
+        x, y, w, h = region
+        return img.crop((x - left, y - top, x - left + w, y - top + h))
+
+    def _cut(self, frame, key):
+        """캡처에서 해상도에 맞게 환산한 영역을 잘라, 기준 해상도 크기로 되돌려서 반환.
+        (OCR 전처리/관문 체크 판정 기준을 해상도와 무관하게 유지)"""
+        w, h = self._regions[key][2:]
+        img = self._crop(frame, self._regions[key])
         bw, bh = self.app_state.cfg["regions"][key][2:]
         if abs(w - bw) > 2 or abs(h - bh) > 2:  # 1~2px 차이는 리사이즈하면 오히려 흐려짐
             img = img.resize((bw, bh), Image.LANCZOS)
         return img
 
-    def _grab_hpbar(self, sct):
+    def _hpbar_region(self):
         """피통 막대 안쪽 띠. 보스 이름 영역 바로 아래(같은 폭)라서 이름 영역에서 계산."""
         x, y, w, h = self._regions["name"]
         k = h / 26  # 기준 이름 영역 높이 26px
-        y, h = y + int(round(36 * k)), max(4, int(round(14 * k)))
-        if self.test_image is not None:
-            return self.test_image.crop((x, y, x + w, y + h))
-        return grab_region(sct, (x, y, w, h))
+        return [x, y + int(round(36 * k)), w, max(4, int(round(14 * k)))]
 
     def run(self):
         try:
@@ -353,6 +364,7 @@ class OcrWorker(QThread):
         last_seen, last_name_check = 0.0, 0.0
         title_seen, last_title_check = 0.0, 0.0
         last_screen_check, screen = 0.0, None
+        confirm_soon = False
         while self._running:
             t0 = time.monotonic()
             cfg = self.app_state.cfg
@@ -365,12 +377,16 @@ class OcrWorker(QThread):
                     log.info("화면 해상도 %sx%s", *screen)
             self._regions = effective_regions(cfg, screen)
             raw_name = raw_title = None
+            # 확인 차례: 직전에 바뀐 줄 수만 빨리 다시 읽고 나머지는 건너뜀
+            confirming, confirm_soon = confirm_soon, False
             try:
                 # 콘텐츠 제목 + 관문 체크 표시 (1초마다)
-                if data["raids"] and t0 - last_title_check >= 1.0:
+                if not confirming and data["raids"] and t0 - last_title_check >= 1.0:
                     last_title_check = t0
-                    cand, score, raw_title = ocr.read_title(self._grab(sct, "title"),
-                                                            list(data["raids"]))
+                    frame = self._capture(sct, [self._regions["title"], self._regions["gate"]])
+                    cand, score, raw_title = ocr.read_title(
+                        self._cut(frame, "title"), list(data["raids"]), known=title,
+                        known_score=cfg["name_match_threshold"])
                     if cand and score >= cfg["name_match_threshold"]:
                         if cand != title:
                             title, gate, gate_pending = cand, None, None
@@ -378,7 +394,7 @@ class OcrWorker(QThread):
                     elif title and t0 - title_seen > cfg["lost_timeout_s"]:
                         title, gate, gate_pending = None, None, None
                     if title:
-                        g = ocr.read_gate(self._grab(sct, "gate"))
+                        g = ocr.read_gate(self._cut(frame, "gate"))
                         # 관문 표시가 접혀 있으면(None) 마지막으로 본 관문 유지
                         if g is not None and g != gate:
                             if gate is None or g == gate_pending:
@@ -386,10 +402,15 @@ class OcrWorker(QThread):
                             else:
                                 gate_pending = g
 
-                if boss is None or t0 - last_name_check >= 1.0:
+                hpbar = self._hpbar_region()
+                frame = self._capture(sct, [self._regions["bars"]] if confirming else
+                                      [self._regions["name"], hpbar, self._regions["bars"]])
+                if not confirming and (boss is None or t0 - last_name_check >= 1.0):
                     last_name_check = t0
                     names = all_boss_names(data)
-                    cand, score, raw_name = ocr.read_name(self._grab(sct, "name"), names)
+                    cand, score, raw_name = ocr.read_name(
+                        self._cut(frame, "name"), names, known=boss,
+                        known_score=cfg["name_match_threshold"])
                     if cand and score >= cfg["name_match_threshold"]:
                         if cand != boss:
                             boss, bars, pending = cand, None, None
@@ -398,19 +419,21 @@ class OcrWorker(QThread):
                         boss, bars, pending = None, None, None
 
                 # 피통이 ???(회색)인지: 글자 대신 색으로 판단, 2번 연속 같은 결과일 때 전환
-                now_hidden = ocr.is_hidden_hp_bar(self._grab_hpbar(sct))
-                hidden_streak = hidden_streak + 1 if now_hidden != hidden else 0
-                if hidden_streak >= 2:
-                    hidden, hidden_streak = now_hidden, 0
+                if not confirming:
+                    now_hidden = ocr.is_hidden_hp_bar(self._crop(frame, hpbar))
+                    hidden_streak = hidden_streak + 1 if now_hidden != hidden else 0
+                    if hidden_streak >= 2:
+                        hidden, hidden_streak = now_hidden, 0
 
                 if boss is not None and not hidden:
-                    val, raw_bars = ocr.read_bars(self._grab(sct, "bars"))
+                    val, raw_bars = ocr.read_bars(self._cut(frame, "bars"))
                     # 같은 값이 2번 연속 읽혀야 반영 (OCR 오인식 방지)
                     if val is not None and val != bars:
                         if val == pending:
                             bars, pending = val, None
                         else:
                             pending = val
+                            confirm_soon = not confirming  # 연달아 빨리 읽지는 않음
                 else:
                     raw_bars = []
                 self.state.emit({"boss": boss, "bars": bars, "title": title, "gate": gate,
@@ -421,7 +444,10 @@ class OcrWorker(QThread):
                                  "hidden": hidden, "raw_name": f"오류: {e}", "raw_bars": [],
                                  "raw_title": None})
             dt = time.monotonic() - t0
-            time.sleep(max(0.02, cfg["interval_ms"] / 1000 - dt))
+            period = cfg["interval_ms"] / 1000
+            if confirm_soon:
+                period = min(period, self.CONFIRM_S)
+            time.sleep(max(0.02, period - dt))
 
 
 # ---------------------------------------------------------------- 오버레이 창

@@ -25,16 +25,20 @@ def normalize(text: str) -> str:
     return re.sub(r"[^0-9A-Za-z가-힣]", "", text)
 
 
-def _to_bw(img: Image.Image, mode: str, scale: int) -> Image.Image:
+def _to_bw(img: Image.Image, mode: str) -> np.ndarray:
+    """글자는 검게, 배경은 희게 바꾼 흑백 배열 (원본 크기)."""
     a = np.asarray(img.convert("RGB")).astype(np.int16)
     if mode == "white":      # 흰 글씨 (줄 수)
-        out = np.where(a.min(axis=2) > 140, 0, 255).astype(np.uint8)
-    elif mode == "red":      # 붉은 글씨 (보스 이름)
+        return np.where(a.min(axis=2) > 140, 0, 255).astype(np.uint8)
+    if mode == "red":        # 붉은 글씨 (보스 이름)
         r, g, b = a[..., 0], a[..., 1], a[..., 2]
-        out = np.where((r > 100) & (r - g > 30) & (r - b > 30), 0, 255).astype(np.uint8)
-    else:                    # 가장 밝은 채널 반전 (색 무관)
-        out = (255 - a.max(axis=2)).astype(np.uint8)
-    pil = Image.fromarray(out).resize((img.width * scale, img.height * scale), Image.LANCZOS)
+        return np.where((r > 100) & (r - g > 30) & (r - b > 30), 0, 255).astype(np.uint8)
+    return (255 - a.max(axis=2)).astype(np.uint8)  # 가장 밝은 채널 반전 (색 무관)
+
+
+def _enlarge(bw: np.ndarray, scale: int) -> Image.Image:
+    h, w = bw.shape
+    pil = Image.fromarray(bw).resize((w * scale, h * scale), Image.LANCZOS)
     return ImageOps.expand(pil, border=30, fill=255)
 
 
@@ -58,6 +62,7 @@ class Ocr:
             )
         self.en = _make_engine("en-US") or self.ko
         self._loop = asyncio.new_event_loop()
+        self._cache = {}  # (엔진, 방식, 배율, 크기) → (직전 흑백 이미지, 읽은 글자)
 
     def recognize(self, engine, img: Image.Image) -> str:
         img = img.convert("RGBA")
@@ -74,27 +79,46 @@ class Ocr:
         result = self._loop.run_until_complete(run())
         return " ".join(line.text for line in result.lines)
 
-    def read_name(self, img: Image.Image, candidates, modes=("gray", "red")):
-        """글자를 읽어 candidates 중 가장 비슷한 것을 반환. (이름|None, 점수, 원문)"""
+    def _read(self, lang, img: Image.Image, mode, scale) -> str:
+        """전처리 후 OCR. 전처리 결과가 직전과 완전히 같으면 OCR 없이 직전 글자를 반환."""
+        bw = _to_bw(img, mode)
+        key, pixels = (lang, mode, scale, bw.shape), bw.tobytes()
+        cached = self._cache.get(key)
+        if cached is not None and cached[0] == pixels:
+            return cached[1]
+        text = self.recognize(self.en if lang == "en" else self.ko, _enlarge(bw, scale))
+        self._cache[key] = (pixels, text)
+        return text
+
+    def read_name(self, img: Image.Image, candidates, modes=("gray", "red"), known=None,
+                  known_score=0.6):
+        """글자를 읽어 candidates 중 가장 비슷한 것을 반환. (이름|None, 점수, 원문)
+        known(지금 표시 중인 이름)이 known_score 이상으로, 다른 후보와 뚜렷한 차이로 다시
+        읽히면 나머지 방식은 생략."""
         best = (None, 0.0, "")
         for mode in modes:
-            raw = self.recognize(self.ko, _to_bw(img, mode, 3))
+            raw = self._read("ko", img, mode, 3)
             got = normalize(raw)
             if not got:
                 continue
-            for cand in candidates:
-                score = SequenceMatcher(None, got, normalize(cand)).ratio()
+            scores = {c: SequenceMatcher(None, got, normalize(c)).ratio() for c in candidates}
+            for cand, score in scores.items():
                 if score > best[1]:
                     best = (cand, score, raw)
             if best[1] >= 0.85:
                 break
+            if known in scores and scores[known] >= known_score:
+                others = max((s for c, s in scores.items() if c != known), default=0.0)
+                if scores[known] - others >= 0.2:
+                    break
             if best[0] is None:
                 best = (None, 0.0, raw)
         return best
 
-    def read_title(self, img: Image.Image, candidates):
+    def read_title(self, img: Image.Image, candidates, known=None, known_score=0.6):
         """왼쪽 위 콘텐츠 제목 (예: 종막 : 최후의 날)."""
-        return self.read_name(img, candidates, modes=("white", "gray"))
+        return self.read_name(img, candidates, modes=("white", "gray"), known=known,
+                              known_score=known_score)
 
     @staticmethod
     def read_gate(img: Image.Image):
@@ -133,14 +157,17 @@ class Ocr:
         return saturation < 12 and evenness < 10 and 35 < float(lum.mean()) < 160
 
     def read_bars(self, img: Image.Image):
-        """줄 수 영역을 여러 방식으로 읽고 다수결. (줄수|None, 원문들)"""
+        """줄 수 영역을 여러 방식으로 읽고 다수결. (줄수|None, 원문들)
+        앞의 두 방식이 같은 값을 읽으면 이미 다수이므로 가장 느린 세 번째는 생략."""
         votes, raws = [], []
-        for engine, scale in ((self.en, 2), (self.ko, 2), (self.ko, 4)):
-            raw = self.recognize(engine, _to_bw(img, "white", scale))
+        for lang, scale in (("en", 2), ("ko", 2), ("ko", 4)):
+            raw = self._read(lang, img, "white", scale)
             raws.append(raw)
             v = parse_bars(raw)
             if v is not None:
                 votes.append(v)
+                if votes.count(v) == 2:
+                    break
         if not votes:
             return None, raws
         value, count = Counter(votes).most_common(1)[0]
