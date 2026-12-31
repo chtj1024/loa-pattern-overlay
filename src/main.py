@@ -33,7 +33,7 @@ from patterns import (GUIDE_TEXT, all_boss_names, bar_patterns, dir_signature, e
 _MSS = getattr(mss, "MSS", None) or mss.mss
 
 APP_NAME = "로아 패턴 오버레이"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 NOTICE_VERSION = 2  # 첫 실행 안내 문구 버전 (문구를 바꾸면 올림)
 
 # 프로그램 폴더: exe로 묶였을 땐 exe가 있는 폴더, 아니면 이 파일이 있는 폴더 (업데이트 시 통째로 교체)
